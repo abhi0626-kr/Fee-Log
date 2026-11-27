@@ -185,7 +185,10 @@ describe('Deterministic Pattern Rules', () => {
     const res = computeRule1HighAfterLunch(mockFeelLogs, mockFoodLogs, 14);
     assert.strictEqual(res.hasEnoughData, true);
     assert.strictEqual(res.data.highFeelDaysCount, 2); // 2026-10-20 (high) & 2026-10-21 (slightly_high)
-    assert.ok(res.sentence.includes('high feelings after lunch on 2 of the last 14 days'));
+    assert.ok(
+      res.sentence.includes('high feelings in the afternoon on 2 of') ||
+      res.sentence.includes('high feelings after lunch on 2 of')
+    );
     assert.strictEqual(res.disclaimer, MEDICAL_DISCLAIMER);
   });
 

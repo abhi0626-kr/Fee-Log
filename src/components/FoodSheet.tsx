@@ -8,6 +8,8 @@ import {
   FoodLog,
   COMMON_FOOD_CHIPS,
   FOOD_PORTIONS_MAP,
+  FoodTextEstimateItemBreakdown,
+  UserSettings,
 } from '@/types';
 import { getCurrentTimeIST, getDefaultMealTypeByHour, getCurrentHourIST } from '@/lib/date-utils';
 import { saveFoodLog, getActiveUserId, getSettings, saveSettings } from '@/lib/sync-storage';
@@ -43,11 +45,18 @@ export default function FoodSheet({
   const [calories, setCalories] = useState<number | ''>('');
   const [isMacrosManuallyEdited, setIsMacrosManuallyEdited] = useState<boolean>(false);
 
-  // AI Scanner state
+  // AI Scanner & Text Macro Estimator state
   const [isScanning, setIsScanning] = useState<boolean>(false);
+  const [isEstimatingAi, setIsEstimatingAi] = useState<boolean>(false);
   const [scanMessage, setScanMessage] = useState<{ text: string; type: 'success' | 'error' | 'info' } | null>(null);
   const [showKeyPrompt, setShowKeyPrompt] = useState<boolean>(false);
+  const [keyPromptTarget, setKeyPromptTarget] = useState<'text' | 'plate'>('text');
   const [tempApiKey, setTempApiKey] = useState<string>('');
+  const [tempProvider, setTempProvider] = useState<'auto' | 'groq' | 'gemini' | 'openai' | 'anthropic' | 'openrouter' | 'custom'>('auto');
+  const [tempCustomModel, setTempCustomModel] = useState<string>('');
+  const [tempCustomBaseUrl, setTempCustomBaseUrl] = useState<string>('');
+  const [aiParsedBreakdown, setAiParsedBreakdown] = useState<FoodTextEstimateItemBreakdown[] | null>(null);
+  const [aiExplanation, setAiExplanation] = useState<string | null>(null);
   const galleryInputRef = useRef<HTMLInputElement>(null);
   const cameraVideoRef = useRef<HTMLVideoElement>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
@@ -69,6 +78,8 @@ export default function FoodSheet({
     if (isOpen) {
       setScanMessage(null);
       setShowKeyPrompt(false);
+      setAiParsedBreakdown(null);
+      setAiExplanation(null);
       setSelectedChipForPortion(null);
       setCustomPortionInput('');
 
@@ -209,6 +220,8 @@ export default function FoodSheet({
       } else {
         nextItems = `${trimmed}, ${portionValue}`;
       }
+      setAiParsedBreakdown(null);
+      setAiExplanation(null);
       updateNutrientEstimates(nextItems, carbSize);
       return nextItems;
     });
@@ -223,6 +236,8 @@ export default function FoodSheet({
         .map((s) => s.trim())
         .filter((s) => s.toLowerCase() !== segmentRaw.toLowerCase() && s.length > 0);
       const nextItems = parts.join(', ');
+      setAiParsedBreakdown(null);
+      setAiExplanation(null);
       updateNutrientEstimates(nextItems, carbSize);
       return nextItems;
     });
@@ -258,6 +273,8 @@ export default function FoodSheet({
   const handleItemsChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const nextVal = e.target.value;
     setItems(nextVal);
+    setAiParsedBreakdown(null);
+    setAiExplanation(null);
     updateNutrientEstimates(nextVal, carbSize);
   };
 
@@ -273,6 +290,8 @@ export default function FoodSheet({
     setFiberG(est.fiber_g);
     setSugarG(est.sugar_g);
     setCalories(est.calories);
+    setAiParsedBreakdown(null);
+    setAiExplanation(null);
     setIsMacrosManuallyEdited(false);
   };
 
@@ -455,18 +474,152 @@ export default function FoodSheet({
     }
   };
 
-  const handleSaveApiKeyAndScan = () => {
+  // AI Text Food & Nutrient Estimator Trigger
+  const handleAiEstimate = async (forceDemo: boolean = false, keyOverride?: string) => {
+    if (!items.trim() && !forceDemo) {
+      setScanMessage({
+        text: 'Please enter food items with quantity (e.g. "6 Chapathi, 200g semiya / upma") to estimate.',
+        type: 'error',
+      });
+      return;
+    }
+
+    setIsEstimatingAi(true);
+    setScanMessage(null);
+
+    try {
+      const currentSettings = getSettings();
+      const prov = currentSettings.ai_provider || 'auto';
+
+      let apiKey = keyOverride;
+      if (!apiKey) {
+        if (prov === 'groq') apiKey = currentSettings.groq_api_key;
+        else if (prov === 'gemini') apiKey = currentSettings.gemini_api_key;
+        else if (prov === 'openai') apiKey = currentSettings.openai_api_key;
+        else if (prov === 'anthropic') apiKey = currentSettings.anthropic_api_key;
+        else if (prov === 'openrouter') apiKey = currentSettings.openrouter_api_key;
+        else if (prov === 'custom') apiKey = currentSettings.custom_ai_api_key;
+        else {
+          apiKey =
+            currentSettings.gemini_api_key ||
+            currentSettings.groq_api_key ||
+            currentSettings.openai_api_key ||
+            currentSettings.anthropic_api_key ||
+            currentSettings.openrouter_api_key ||
+            currentSettings.custom_ai_api_key;
+        }
+      }
+
+      const response = await fetch('/api/estimate-food-text', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: items.trim() || '6 Chapathi, 200g semiya / upma',
+          mealHint: meal,
+          carbSize,
+          apiKey: apiKey || undefined,
+          fallbackGeminiKey: currentSettings.gemini_api_key || undefined,
+          fallbackGroqKey: currentSettings.groq_api_key || undefined,
+          provider: prov,
+          model: currentSettings.ai_model || undefined,
+          customBaseUrl: currentSettings.ai_custom_base_url || undefined,
+          isDemo: forceDemo,
+        }),
+      });
+
+      const json = await response.json();
+
+      if (!response.ok || !json.success) {
+        if (json.error === 'NO_API_KEY') {
+          setKeyPromptTarget('text');
+          setShowKeyPrompt(true);
+          setScanMessage({
+            text: 'AI API Key required. Add your Groq (Free & Fast), Google Gemini, OpenAI, Claude, or OpenRouter key.',
+            type: 'info',
+          });
+        } else {
+          setScanMessage({
+            text: json.message || 'AI estimation failed.',
+            type: 'error',
+          });
+        }
+        setIsEstimatingAi(false);
+        return;
+      }
+
+      // Success: populate Fitness Macros & Nutrients with AI findings!
+      const data = json.data;
+      if (forceDemo && !items.trim()) {
+        setItems(data.items);
+      }
+      setCarbsG(data.carbs_g);
+      setProteinG(data.protein_g);
+      setFiberG(data.fiber_g);
+      setSugarG(data.sugar_g ?? 0);
+      setCalories(data.calories);
+      if (data.carb_size) {
+        setCarbSize(data.carb_size);
+      }
+      setIsMacrosManuallyEdited(true);
+
+      if (Array.isArray(data.breakdown) && data.breakdown.length > 0) {
+        setAiParsedBreakdown(data.breakdown);
+      }
+      if (data.explanation) {
+        setAiExplanation(data.explanation);
+      }
+
+      const providerLabel = data.providerUsed || 'AI';
+      setScanMessage({
+        text: `✨ ${providerLabel} estimated: ${data.carbs_g}g carbs, ${data.protein_g}g protein, ${data.calories} kcal! Added to Fitness Macros & Nutrients.`,
+        type: 'success',
+      });
+      setShowKeyPrompt(false);
+    } catch (err) {
+      setScanMessage({
+        text: (err as Error).message || 'Network error estimating macros with AI.',
+        type: 'error',
+      });
+    } finally {
+      setIsEstimatingAi(false);
+    }
+  };
+
+  const handleSaveApiKey = () => {
     if (!tempApiKey.trim()) return;
     const cleanKey = tempApiKey.trim();
-    if (cleanKey.startsWith('gsk_')) {
-      saveSettings({ groq_api_key: cleanKey });
-    } else if (cleanKey.startsWith('sk-')) {
-      saveSettings({ openai_api_key: cleanKey });
-    } else {
-      saveSettings({ gemini_api_key: cleanKey });
+
+    let detectedProvider = tempProvider;
+    if (detectedProvider === 'auto') {
+      if (cleanKey.startsWith('gsk_')) detectedProvider = 'groq';
+      else if (cleanKey.startsWith('sk-ant-')) detectedProvider = 'anthropic';
+      else if (cleanKey.startsWith('sk-or-')) detectedProvider = 'openrouter';
+      else if (cleanKey.startsWith('sk-')) detectedProvider = 'openai';
+      else if (cleanKey.startsWith('AIzaSy')) detectedProvider = 'gemini';
+      else detectedProvider = 'gemini';
     }
+
+    const updates: Partial<UserSettings> = {
+      ai_provider: detectedProvider,
+    };
+    if (detectedProvider === 'groq') updates.groq_api_key = cleanKey;
+    else if (detectedProvider === 'gemini') updates.gemini_api_key = cleanKey;
+    else if (detectedProvider === 'openai') updates.openai_api_key = cleanKey;
+    else if (detectedProvider === 'anthropic') updates.anthropic_api_key = cleanKey;
+    else if (detectedProvider === 'openrouter') updates.openrouter_api_key = cleanKey;
+    else if (detectedProvider === 'custom') updates.custom_ai_api_key = cleanKey;
+
+    if (tempCustomModel.trim()) updates.ai_model = tempCustomModel.trim();
+    if (tempCustomBaseUrl.trim()) updates.ai_custom_base_url = tempCustomBaseUrl.trim();
+
+    saveSettings(updates);
     setShowKeyPrompt(false);
-    handleScanPlate(false, cleanKey);
+
+    if (keyPromptTarget === 'plate') {
+      handleScanPlate(false, cleanKey);
+    } else {
+      handleAiEstimate(false, cleanKey);
+    }
   };
 
   const handleStep = (
@@ -767,60 +920,148 @@ export default function FoodSheet({
               </div>
             )}
 
-            {/* In-modal Gemini / OpenAI API Key prompt if not yet set */}
+            {/* In-modal Gemini / OpenAI / Groq / Claude API Key prompt */}
             {showKeyPrompt && (
-              <div className="p-3 rounded-xl bg-surface-container border border-tertiary/30 space-y-2 animate-in fade-in">
-                <div className="flex items-center justify-between text-xs font-bold text-tertiary">
-                  <span>Enter OpenAI, Groq, or Gemini Key</span>
+              <div className="p-4 rounded-2xl bg-surface-container border border-teal-500/40 shadow-xl space-y-3 animate-in fade-in">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-teal-300">
+                    <span className="material-symbols-outlined text-base">key</span>
+                    <span>Enter AI API Key to Estimate Macros</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowKeyPrompt(false)}
+                    className="text-on-surface-variant hover:text-on-surface p-1 rounded-full cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-sm">close</span>
+                  </button>
+                </div>
+
+                <p className="text-[11px] text-on-surface-variant">
+                  Feelog uses AI to read food items with quantities and calculate exact carbs, protein, fiber, sugar &amp; calories.
+                </p>
+
+                {/* Provider Selector Tabs */}
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 p-1 bg-surface-container-low rounded-xl border border-white/5 text-[10px]">
+                  {(
+                    [
+                      { id: 'auto', label: 'Auto-Detect' },
+                      { id: 'groq', label: 'Groq (Fast)' },
+                      { id: 'gemini', label: 'Gemini' },
+                      { id: 'openai', label: 'OpenAI' },
+                      { id: 'anthropic', label: 'Claude' },
+                      { id: 'custom', label: 'Custom' },
+                    ] as const
+                  ).map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setTempProvider(p.id)}
+                      className={`py-1 text-center font-bold rounded-lg transition-all ${
+                        tempProvider === p.id
+                          ? 'bg-teal-500 text-black shadow-sm'
+                          : 'text-on-surface-variant hover:text-on-surface'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Key Input */}
+                <div>
+                  <input
+                    type="password"
+                    value={tempApiKey}
+                    onChange={(e) => setTempApiKey(e.target.value)}
+                    placeholder={
+                      tempProvider === 'groq'
+                        ? 'Paste Groq key (starts with gsk_...)'
+                        : tempProvider === 'gemini'
+                        ? 'Paste Google Gemini key (AIzaSy...)'
+                        : tempProvider === 'openai'
+                        ? 'Paste OpenAI key (starts with sk-...)'
+                        : tempProvider === 'anthropic'
+                        ? 'Paste Anthropic key (starts with sk-ant-...)'
+                        : 'Paste API Key (gsk_..., AIzaSy..., sk-...)'
+                    }
+                    className="w-full px-3.5 py-2 rounded-xl bg-surface-container-high border border-white/10 text-xs text-on-surface font-mono focus:outline-none focus:ring-1 focus:ring-teal-400"
+                  />
+                </div>
+
+                {/* Custom Base URL & Model if Custom selected */}
+                {tempProvider === 'custom' && (
+                  <div className="grid grid-cols-2 gap-2 text-xs">
+                    <input
+                      type="text"
+                      value={tempCustomBaseUrl}
+                      onChange={(e) => setTempCustomBaseUrl(e.target.value)}
+                      placeholder="Base URL (e.g. https://api.deepseek.com/v1)"
+                      className="w-full px-3 py-1.5 rounded-lg bg-surface-container-high border border-white/10 text-xs text-on-surface"
+                    />
+                    <input
+                      type="text"
+                      value={tempCustomModel}
+                      onChange={(e) => setTempCustomModel(e.target.value)}
+                      placeholder="Model name (e.g. deepseek-chat)"
+                      className="w-full px-3 py-1.5 rounded-lg bg-surface-container-high border border-white/10 text-xs text-on-surface"
+                    />
+                  </div>
+                )}
+
+                {/* Links to free keys */}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-on-surface-variant pt-0.5">
+                  <span>Need an API key?</span>
                   <div className="flex items-center gap-2">
                     <a
                       href="https://console.groq.com/keys"
                       target="_blank"
                       rel="noreferrer"
-                      className="text-[10px] text-outline hover:text-on-surface underline"
+                      className="text-teal-400 hover:underline"
                     >
-                      Groq ↗
-                    </a>
-                    <a
-                      href="https://platform.openai.com/api-keys"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-[10px] text-outline hover:text-on-surface underline"
-                    >
-                      OpenAI ↗
+                      Free Groq Key ↗
                     </a>
                     <a
                       href="https://aistudio.google.com/app/apikey"
                       target="_blank"
                       rel="noreferrer"
-                      className="text-[10px] text-outline hover:text-on-surface underline"
+                      className="text-teal-400 hover:underline"
                     >
-                      Gemini ↗
+                      Free Gemini Key ↗
+                    </a>
+                    <a
+                      href="https://platform.openai.com/api-keys"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-teal-400 hover:underline"
+                    >
+                      OpenAI ↗
                     </a>
                   </div>
                 </div>
-                <input
-                  type="password"
-                  value={tempApiKey}
-                  onChange={(e) => setTempApiKey(e.target.value)}
-                  placeholder="Paste sk-... (OpenAI), gsk_... (Groq), or AIzaSy... (Gemini)"
-                  className="w-full px-3 py-1.5 rounded-lg bg-surface-container-high border border-white/10 text-xs text-on-surface font-mono focus:outline-none focus:ring-1 focus:ring-tertiary"
-                />
-                <div className="flex items-center gap-2 pt-1">
+
+                {/* Actions */}
+                <div className="flex items-center gap-2 pt-1 border-t border-white/5">
                   <button
                     type="button"
-                    onClick={handleSaveApiKeyAndScan}
+                    onClick={handleSaveApiKey}
                     disabled={!tempApiKey.trim()}
-                    className="flex-1 py-1.5 rounded-lg bg-primary-container text-on-primary font-bold text-xs hover:bg-primary transition-all disabled:opacity-50 cursor-pointer"
+                    className="flex-1 py-2 rounded-xl bg-gradient-to-r from-teal-400 to-cyan-400 hover:from-teal-300 hover:to-cyan-300 text-black font-bold text-xs shadow transition-all active:scale-95 disabled:opacity-40 cursor-pointer"
                   >
-                    Save &amp; Scan Plate
+                    {keyPromptTarget === 'plate' ? 'Save & Scan Plate' : 'Save & Estimate Food'}
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleScanPlate(true)}
-                    className="px-3 py-1.5 rounded-lg bg-surface-container-high hover:bg-surface-bright text-on-surface text-xs font-semibold cursor-pointer"
+                    onClick={() => {
+                      if (keyPromptTarget === 'plate') {
+                        handleScanPlate(true);
+                      } else {
+                        handleAiEstimate(true);
+                      }
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-surface-container-high hover:bg-surface-bright text-on-surface text-xs font-semibold cursor-pointer transition-colors"
                   >
-                    Try Demo Scan
+                    Try Demo AI
                   </button>
                 </div>
               </div>
@@ -830,11 +1071,27 @@ export default function FoodSheet({
           {/* Items & Quick Chips */}
           <div>
             <div className="flex items-center justify-between mb-2">
-              <label className="text-xs font-semibold text-on-surface-variant uppercase tracking-wider">
-                Food Items
+              <label className="text-xs font-semibold text-on-surface-variant uppercase tracking-wider flex items-center gap-1.5">
+                <span>Food Items</span>
+                {aiParsedBreakdown && (
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-teal-500/20 text-teal-300 font-bold border border-teal-500/30">
+                    ✨ AI Estimated
+                  </span>
+                )}
               </label>
               <div className="flex items-center gap-2">
-                <span className="text-[11px] text-tertiary">Quick add &amp; auto-estimate</span>
+                <button
+                  type="button"
+                  onClick={() => handleAiEstimate(false)}
+                  disabled={isEstimatingAi || !items.trim()}
+                  className="flex items-center gap-1 px-3 py-1 text-xs font-bold rounded-full bg-gradient-to-r from-teal-500/25 to-cyan-500/25 hover:from-teal-500/40 hover:to-cyan-500/40 text-teal-300 border border-teal-500/35 transition-all active:scale-95 disabled:opacity-40 cursor-pointer shadow-sm"
+                  title="Estimate macros and nutrients from entered food with AI"
+                >
+                  <span className={`material-symbols-outlined text-[13px] ${isEstimatingAi ? 'animate-spin' : ''}`}>
+                    {isEstimatingAi ? 'sync' : 'auto_awesome'}
+                  </span>
+                  <span>{isEstimatingAi ? 'Estimating...' : 'AI Auto-Estimate'}</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => setIsEditingChips(!isEditingChips)}
@@ -847,17 +1104,76 @@ export default function FoodSheet({
                 </button>
               </div>
             </div>
-            <input
-              type="text"
-              value={items}
-              onChange={handleItemsChange}
-              placeholder="e.g. 100g Rice, 3 Egg or 2 Chapathi, 100g Dal"
-              className="w-full px-4 py-2.5 bg-surface-container-low border border-white/10 rounded-xl text-sm font-medium text-on-surface placeholder:text-outline focus:outline-none focus:ring-2 focus:ring-primary mb-2.5"
-              required
-            />
+
+            <div className="relative mb-2.5">
+              <input
+                type="text"
+                value={items}
+                onChange={handleItemsChange}
+                placeholder="e.g. 6 Chapathi, 200g semiya / upma or 100g Rice, 3 Egg"
+                className="w-full px-4 py-2.5 bg-surface-container-low border border-white/10 rounded-xl text-sm font-medium text-on-surface placeholder:text-outline focus:outline-none focus:ring-2 focus:ring-primary pr-24"
+                required
+              />
+              {items.trim() && (
+                <button
+                  type="button"
+                  onClick={() => handleAiEstimate(false)}
+                  disabled={isEstimatingAi}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 px-2.5 py-1 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 border border-teal-500/30 text-teal-300 text-xs font-bold flex items-center gap-1 transition-all active:scale-95 disabled:opacity-40 cursor-pointer"
+                  title="Use AI to read and estimate entered foods"
+                >
+                  <span className={`material-symbols-outlined text-xs ${isEstimatingAi ? 'animate-spin' : ''}`}>
+                    {isEstimatingAi ? 'sync' : 'auto_awesome'}
+                  </span>
+                  <span>{isEstimatingAi ? '...' : 'Estimate'}</span>
+                </button>
+              )}
+            </div>
+
+            {/* AI Explanation Insight Banner */}
+            {aiExplanation && (
+              <div className="mb-2.5 px-3 py-2 rounded-xl bg-teal-500/10 border border-teal-500/25 text-xs text-teal-200 flex items-start justify-between gap-2 animate-fadeIn">
+                <div className="flex items-start gap-1.5">
+                  <span className="material-symbols-outlined text-sm text-teal-400 shrink-0 mt-0.5">auto_awesome</span>
+                  <span className="text-[11px] leading-relaxed text-teal-100">{aiExplanation}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAiExplanation(null)}
+                  className="text-teal-400/60 hover:text-teal-300 shrink-0"
+                  title="Dismiss note"
+                >
+                  <span className="material-symbols-outlined text-xs">close</span>
+                </button>
+              </div>
+            )}
 
             {/* Recognized Items & Breakdown Badges */}
-            {parsedItemDetails.length > 0 && (
+            {aiParsedBreakdown && aiParsedBreakdown.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5 mb-2.5">
+                {aiParsedBreakdown.map((detail, idx) => (
+                  <span
+                    key={idx}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs bg-teal-950/40 border border-teal-500/40 text-on-surface shadow-sm animate-fadeIn"
+                  >
+                    <span>{detail.icon || '🍽️'}</span>
+                    <span className="font-bold text-teal-100">{detail.item}</span>
+                    <span className="text-[10px] text-teal-300 font-mono">
+                      {detail.carbs_g}g C · {detail.protein_g}g P · {detail.calories} kcal
+                    </span>
+                    <span className="text-[9px] px-1 rounded bg-teal-500/30 text-teal-300 font-bold">AI</span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveItemSegment(detail.item)}
+                      className="text-on-surface-variant hover:text-red-400 p-0.5 rounded-full transition-colors cursor-pointer"
+                      title={`Remove ${detail.item}`}
+                    >
+                      <span className="material-symbols-outlined text-[13px] block">close</span>
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : parsedItemDetails.length > 0 ? (
               <div className="flex flex-wrap gap-1.5 mb-2.5">
                 {parsedItemDetails.map((detail, idx) => (
                   <span
@@ -880,7 +1196,7 @@ export default function FoodSheet({
                   </span>
                 ))}
               </div>
-            )}
+            ) : null}
 
             {/* Quick Chips Mode vs Edit Mode */}
             {!isEditingChips ? (
@@ -1109,15 +1425,40 @@ export default function FoodSheet({
                   Fitness Macros &amp; Nutrients
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={handleForceRecalculate}
-                className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-tertiary bg-tertiary-container/20 hover:bg-tertiary-container/30 border border-tertiary/20 rounded-full transition-all active:scale-95 cursor-pointer"
-                title="Recalculate nutrition from current food items and portion"
-              >
-                <span className="material-symbols-outlined text-xs">auto_awesome</span>
-                <span>Auto-Estimate</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setKeyPromptTarget('text');
+                    setShowKeyPrompt(true);
+                  }}
+                  className="flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-on-surface-variant hover:text-on-surface bg-surface-container hover:bg-surface-bright border border-white/10 rounded-full transition-all cursor-pointer"
+                  title="Configure AI API Key (Groq, Gemini, OpenAI, Claude, OpenRouter)"
+                >
+                  <span className="material-symbols-outlined text-xs">key</span>
+                  <span>AI Key</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleAiEstimate(false)}
+                  disabled={isEstimatingAi || !items.trim()}
+                  className="flex items-center gap-1 px-3 py-1 text-[11px] font-bold text-black bg-gradient-to-r from-teal-400 to-cyan-400 hover:from-teal-300 hover:to-cyan-300 rounded-full shadow-md transition-all active:scale-95 disabled:opacity-40 cursor-pointer"
+                  title="Use AI to read entered food and quantity and estimate fitness macros"
+                >
+                  <span className={`material-symbols-outlined text-xs ${isEstimatingAi ? 'animate-spin' : ''}`}>
+                    {isEstimatingAi ? 'sync' : 'auto_awesome'}
+                  </span>
+                  <span>{isEstimatingAi ? 'AI Estimating...' : 'Auto-Estimate'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleForceRecalculate}
+                  className="p-1 text-on-surface-variant hover:text-on-surface hover:bg-white/10 rounded-full transition-colors cursor-pointer"
+                  title="Recalculate using offline formula"
+                >
+                  <span className="material-symbols-outlined text-sm block">refresh</span>
+                </button>
+              </div>
             </div>
 
             {/* Live Net Carb & Calorie Banner */}

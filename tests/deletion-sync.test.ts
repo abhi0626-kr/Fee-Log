@@ -20,6 +20,10 @@ import {
   getFoodLogs,
   saveInsulinLog,
   getInsulinLogs,
+  saveActivityLog,
+  getActivityLogs,
+  saveFeelLog,
+  getFeelLogs,
   deleteFoodLog,
   isIdDeleted,
   getDeletedIdsMap,
@@ -65,20 +69,23 @@ describe('Deletion Tombstones and Deduplication', () => {
   });
 
   it('deduplicates identical dinner logs safely', () => {
-    // Simulate user having 3 duplicate dinner logs
+    // Simulate user having 3 duplicate dinner logs with separate IDs (e.g. from cloud sync or multi-device)
     saveFoodLog({
+      id: 'food-d1',
       meal: 'dinner',
       items: '8 chapathi, Greengram',
       log_date: '2026-10-26',
       log_time: '20:05',
     });
     saveFoodLog({
+      id: 'food-d2',
       meal: 'dinner',
       items: '8 chapathi, Greengram',
       log_date: '2026-10-26',
       log_time: '20:05',
     });
     saveFoodLog({
+      id: 'food-d3',
       meal: 'dinner',
       items: '8 chapathi, Greengram',
       log_date: '2026-10-26',
@@ -299,5 +306,163 @@ describe('Deletion Tombstones and Deduplication', () => {
     assert.strictEqual(summary.maxSugar, 25);
     // 18.3 / 25 * 100 = 73.2% -> 73%
     assert.strictEqual(summary.sugarPercent, 73);
+  });
+
+  it('deduplicates duplicate insulin doses on the same date even if times and notes differ', () => {
+    // Simulate user having 2 morning regular doses and 2 night doses for 2026-11-26
+    saveInsulinLog({
+      id: 'ins-morning-1',
+      log_date: '2026-11-26',
+      log_time: '07:50',
+      insulin_type: 'morning_regular',
+      units: 20,
+      taken: true,
+      note: 'Before breakfast .',
+    });
+    saveInsulinLog({
+      id: 'ins-morning-2',
+      log_date: '2026-11-26',
+      log_time: '07:50',
+      insulin_type: 'morning_regular',
+      units: 20,
+      taken: true,
+      note: 'Before breakfast',
+    });
+    saveInsulinLog({
+      id: 'ins-night-1',
+      log_date: '2026-11-26',
+      log_time: '20:30',
+      insulin_type: 'night_30_70',
+      units: 25,
+      taken: true,
+      note: 'Before PG dinner',
+    });
+    saveInsulinLog({
+      id: 'ins-night-2',
+      log_date: '2026-11-26',
+      log_time: '22:35',
+      insulin_type: 'night_30_70',
+      units: 25,
+      taken: true,
+      note: 'Before dinner.',
+    });
+
+    assert.strictEqual(getInsulinLogs().length, 4);
+
+    const res = deduplicateLogs();
+    assert.strictEqual(res.insulin, 2);
+
+    const remaining = getInsulinLogs();
+    assert.strictEqual(remaining.length, 2);
+
+    const types = remaining.map((r) => r.insulin_type);
+    assert.ok(types.includes('morning_regular'));
+    assert.ok(types.includes('night_30_70'));
+
+    // Total units should now be 20 + 25 = 45, NOT 90
+    const totalUnits = remaining.reduce((sum, r) => sum + r.units, 0);
+    assert.strictEqual(totalUnits, 45);
+  });
+
+  it('deduplicates duplicate workout runs on the same morning', () => {
+    saveActivityLog({
+      id: 'act-1',
+      log_date: '2026-11-26',
+      log_time: '06:15',
+      activity_type: 'run',
+      duration_min: 82,
+      note: 'User morning run',
+    });
+    saveActivityLog({
+      id: 'act-2',
+      log_date: '2026-11-26',
+      log_time: '06:30',
+      activity_type: 'run',
+      duration_min: 45,
+      note: 'Morning run around Koramangala park (6.5 km)',
+    });
+
+    assert.strictEqual(getActivityLogs().length, 2);
+
+    const res = deduplicateLogs();
+    assert.strictEqual(res.activity, 1);
+
+    const remaining = getActivityLogs();
+    assert.strictEqual(remaining.length, 1);
+    // Should prefer the 82-min user run over the 45-min demo run
+    assert.strictEqual(remaining[0].duration_min, 82);
+  });
+
+  it('automatically prevents duplicate creation when checking in / saving an existing regimen dose', () => {
+    // 1. Initial morning dose
+    const dose1 = saveInsulinLog({
+      log_date: '2026-11-27',
+      log_time: '08:00',
+      insulin_type: 'morning_regular',
+      units: 20,
+      taken: true,
+      note: 'Initial scheduled dose',
+    });
+
+    assert.strictEqual(getInsulinLogs().length, 1);
+
+    // 2. User checks in / logs dose again without passing ID
+    const dose2 = saveInsulinLog({
+      log_date: '2026-11-27',
+      log_time: '08:15',
+      insulin_type: 'morning_regular',
+      units: 22,
+      taken: true,
+      note: 'Updated dose taken with breakfast',
+    });
+
+    // Should update existing dose rather than create a second duplicate
+    assert.strictEqual(getInsulinLogs().length, 1);
+    assert.strictEqual(dose2.id, dose1.id);
+    assert.strictEqual(getInsulinLogs()[0].units, 22);
+    assert.strictEqual(getInsulinLogs()[0].log_time, '08:15');
+  });
+
+  it('ensures getUnifiedLogsForDate collapses duplicates and keeps timeline clean', () => {
+    // Set up duplicate records for 2026-11-26
+    saveInsulinLog({
+      id: 'u-ins-1',
+      log_date: '2026-11-26',
+      log_time: '07:50',
+      insulin_type: 'morning_regular',
+      units: 20,
+      taken: true,
+    });
+    saveInsulinLog({
+      id: 'u-ins-2',
+      log_date: '2026-11-26',
+      log_time: '07:50',
+      insulin_type: 'morning_regular',
+      units: 20,
+      taken: true,
+    });
+
+    saveFoodLog({
+      id: 'u-food-1',
+      log_date: '2026-11-26',
+      log_time: '08:15',
+      meal: 'breakfast',
+      items: '3 idly, sambar',
+      carbs_g: 45,
+    });
+    saveFoodLog({
+      id: 'u-food-2',
+      log_date: '2026-11-26',
+      log_time: '08:15',
+      meal: 'breakfast',
+      items: '3 idly, sambar',
+      carbs_g: 0,
+    });
+
+    const unified = getUnifiedLogsForDate('2026-11-26');
+    // Only 1 insulin and 1 food should be returned, NOT 2 of each!
+    assert.strictEqual(unified.filter((u) => u.category === 'insulin').length, 1);
+    assert.strictEqual(unified.filter((u) => u.category === 'food').length, 1);
+    assert.strictEqual(unified.length, 2);
   });
 });

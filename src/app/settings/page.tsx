@@ -55,6 +55,77 @@ export default function SettingsPage() {
   // Quick Food Chips customizer
   const [newFoodChipText, setNewFoodChipText] = useState('');
 
+  // AI Food Estimator settings & test state
+  const [testAiStatus, setTestAiStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle');
+  const [testAiMessage, setTestAiMessage] = useState<string | null>(null);
+  const [showAiKey, setShowAiKey] = useState(false);
+
+  const handleTestAi = async () => {
+    setTestAiStatus('testing');
+    setTestAiMessage(null);
+    try {
+      const prov = settings.ai_provider || 'auto';
+      let activeKey = '';
+      if (prov === 'groq') activeKey = settings.groq_api_key || '';
+      else if (prov === 'gemini') activeKey = settings.gemini_api_key || '';
+      else if (prov === 'openai') activeKey = settings.openai_api_key || '';
+      else if (prov === 'anthropic') activeKey = settings.anthropic_api_key || '';
+      else if (prov === 'openrouter') activeKey = settings.openrouter_api_key || '';
+      else if (prov === 'custom') activeKey = settings.custom_ai_api_key || '';
+      else {
+        // Auto: prioritize provider with an actual key, preferring Gemini/Groq (free tiers)
+        activeKey =
+          settings.gemini_api_key ||
+          settings.groq_api_key ||
+          settings.openai_api_key ||
+          settings.anthropic_api_key ||
+          settings.openrouter_api_key ||
+          settings.custom_ai_api_key ||
+          '';
+      }
+
+      if (prov !== 'auto' && !activeKey) {
+        setTestAiStatus('error');
+        setTestAiMessage(
+          `No API key entered for ${prov.toUpperCase()}. Please paste your ${prov.toUpperCase()} API key below, or switch Preferred AI Provider to "Google Gemini" (where you already have a key entered) or "Auto-Detect".`
+        );
+        return;
+      }
+
+      const startTime = performance.now();
+      const res = await fetch('/api/estimate-food-text', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: '6 Chapathi, 200g semiya / upma',
+          mealHint: 'lunch',
+          apiKey: activeKey || undefined,
+          fallbackGeminiKey: settings.gemini_api_key || undefined,
+          fallbackGroqKey: settings.groq_api_key || undefined,
+          provider: prov,
+          model: settings.ai_model || undefined,
+          customBaseUrl: settings.ai_custom_base_url || undefined,
+        }),
+      });
+
+      const json = await res.json();
+      const elapsed = Math.round(performance.now() - startTime);
+
+      if (res.ok && json.success) {
+        setTestAiStatus('success');
+        setTestAiMessage(
+          `Success (${elapsed}ms)! AI verified via ${json.data.providerUsed || 'AI'}: ${json.data.carbs_g}g Carbs, ${json.data.protein_g}g Protein, ${json.data.calories} kcal.`
+        );
+      } else {
+        setTestAiStatus('error');
+        setTestAiMessage(json.message || 'AI test request failed.');
+      }
+    } catch (err) {
+      setTestAiStatus('error');
+      setTestAiMessage((err as Error).message || 'Connection failed.');
+    }
+  };
+
   const handleAddFoodChip = async () => {
     const trimmed = newFoodChipText.trim().toLowerCase();
     if (!trimmed) return;
@@ -947,6 +1018,291 @@ export default function SettingsPage() {
             >
               Add Chip
             </button>
+          </div>
+        </div>
+
+        {/* SECTION: AI FOOD & NUTRITION INTELLIGENCE */}
+        <div className="rounded-3xl bg-surface-container/70 border border-white/5 backdrop-blur-xl p-6 shadow-xl space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-surface-container-high/40">
+            <div className="flex items-center gap-2 font-headline-sm text-sm text-on-surface font-bold">
+              <span className="material-symbols-outlined text-teal-400">auto_awesome</span>
+              <span>AI Food &amp; Fitness Macro Intelligence</span>
+            </div>
+            <span
+              className={`text-[11px] px-3 py-1 rounded-full font-bold border self-start sm:self-auto ${
+                Boolean(
+                  settings.groq_api_key ||
+                    settings.gemini_api_key ||
+                    settings.openai_api_key ||
+                    settings.anthropic_api_key ||
+                    settings.openrouter_api_key ||
+                    settings.custom_ai_api_key
+                )
+                  ? 'bg-teal-500/20 text-teal-300 border-teal-500/30'
+                  : 'bg-surface-container-high text-on-surface-variant border-white/10'
+              }`}
+            >
+              {settings.groq_api_key
+                ? 'Groq AI Active'
+                : settings.gemini_api_key
+                ? 'Gemini AI Active'
+                : settings.openai_api_key
+                ? 'OpenAI Active'
+                : settings.anthropic_api_key
+                ? 'Claude Active'
+                : settings.openrouter_api_key
+                ? 'OpenRouter Active'
+                : settings.custom_ai_api_key
+                ? 'Custom AI Active'
+                : 'No API Key Configured'}
+            </span>
+          </div>
+
+          <p className="text-xs text-on-surface-variant leading-relaxed">
+            Configure your AI key to automatically read what food you enter with quantities (e.g. &ldquo;6 Chapathi, 200g semiya / upma&rdquo;) and calculate precision carbs, protein, fiber, sugar &amp; energy for the <strong>Fitness Macros &amp; Nutrients</strong> tracker.
+          </p>
+
+          <div className="space-y-4 text-xs">
+            {/* Preferred AI Provider */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="text-on-surface-variant block mb-1 font-semibold">
+                  Preferred AI Provider
+                </label>
+                <select
+                  value={settings.ai_provider || 'auto'}
+                  onChange={(e) => handleChange('ai_provider', e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-surface-container-low border border-white/10 text-on-surface text-xs focus:outline-none focus:ring-1 focus:ring-teal-400 cursor-pointer"
+                >
+                  <option value="auto">Auto-Detect from API Key (Recommended)</option>
+                  <option value="groq">Groq (Ultra-Fast, Free tier available)</option>
+                  <option value="gemini">Google Gemini (Gemini 2.5/1.5 Flash)</option>
+                  <option value="openai">OpenAI (GPT-4o-mini / GPT-4o)</option>
+                  <option value="anthropic">Anthropic Claude (Claude 3.5 Haiku/Sonnet)</option>
+                  <option value="openrouter">OpenRouter (Multi-model hub)</option>
+                  <option value="custom">Custom OpenAI-Compatible Endpoint</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="text-on-surface-variant block mb-1 font-semibold">
+                  Model Override (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={settings.ai_model || ''}
+                  onChange={(e) => handleChange('ai_model', e.target.value)}
+                  placeholder="e.g. llama-3.3-70b-versatile, gemini-2.5-flash, gpt-4o-mini"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-surface-container-low border border-white/10 text-on-surface text-xs focus:outline-none focus:ring-1 focus:ring-teal-400"
+                />
+              </div>
+            </div>
+
+            {/* Custom Base URL if custom is selected */}
+            {(settings.ai_provider === 'custom' || settings.ai_custom_base_url) && (
+              <div>
+                <label className="text-on-surface-variant block mb-1 font-semibold">
+                  Custom OpenAI-Compatible Base URL
+                </label>
+                <input
+                  type="text"
+                  value={settings.ai_custom_base_url || ''}
+                  onChange={(e) => handleChange('ai_custom_base_url', e.target.value)}
+                  placeholder="e.g. https://api.deepseek.com/v1 or http://localhost:11434/v1"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-surface-container-low border border-white/10 text-on-surface text-xs focus:outline-none focus:ring-1 focus:ring-teal-400"
+                />
+              </div>
+            )}
+
+            {/* API Keys Grid */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+              {/* Groq Key */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-on-surface-variant font-semibold">Groq API Key (Free &amp; Ultra-Fast)</label>
+                  <a
+                    href="https://console.groq.com/keys"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[11px] text-teal-400 hover:underline"
+                  >
+                    Get Free Key ↗
+                  </a>
+                </div>
+                <div className="relative">
+                  <input
+                    type={showAiKey ? 'text' : 'password'}
+                    value={settings.groq_api_key || ''}
+                    onChange={(e) => handleChange('groq_api_key', e.target.value.trim())}
+                    placeholder="gsk_..."
+                    className="w-full px-3.5 py-2.5 pr-10 rounded-xl bg-surface-container-low border border-white/10 text-on-surface text-xs font-mono focus:outline-none focus:ring-1 focus:ring-teal-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAiKey(!showAiKey)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-on-surface-variant hover:text-on-surface"
+                    title={showAiKey ? 'Hide key' : 'Show key'}
+                  >
+                    <span className="material-symbols-outlined text-base">
+                      {showAiKey ? 'visibility_off' : 'visibility'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Google Gemini Key */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-on-surface-variant font-semibold">Google Gemini API Key</label>
+                  <a
+                    href="https://aistudio.google.com/app/apikey"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[11px] text-teal-400 hover:underline"
+                  >
+                    Get Free Key ↗
+                  </a>
+                </div>
+                <input
+                  type={showAiKey ? 'text' : 'password'}
+                  value={settings.gemini_api_key || ''}
+                  onChange={(e) => handleChange('gemini_api_key', e.target.value.trim())}
+                  placeholder="AIzaSy..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-surface-container-low border border-white/10 text-on-surface text-xs font-mono focus:outline-none focus:ring-1 focus:ring-teal-400"
+                />
+              </div>
+
+              {/* OpenAI Key */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-on-surface-variant font-semibold">OpenAI API Key</label>
+                  <a
+                    href="https://platform.openai.com/api-keys"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[11px] text-teal-400 hover:underline"
+                  >
+                    Get Key ↗
+                  </a>
+                </div>
+                <input
+                  type={showAiKey ? 'text' : 'password'}
+                  value={settings.openai_api_key || ''}
+                  onChange={(e) => handleChange('openai_api_key', e.target.value.trim())}
+                  placeholder="sk-..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-surface-container-low border border-white/10 text-on-surface text-xs font-mono focus:outline-none focus:ring-1 focus:ring-teal-400"
+                />
+              </div>
+
+              {/* Anthropic / OpenRouter / Custom Key */}
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-on-surface-variant font-semibold">Anthropic Claude / Other AI Key</label>
+                  <a
+                    href="https://console.anthropic.com/"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[11px] text-teal-400 hover:underline"
+                  >
+                    Claude ↗
+                  </a>
+                </div>
+                <input
+                  type={showAiKey ? 'text' : 'password'}
+                  value={
+                    settings.anthropic_api_key ||
+                    settings.openrouter_api_key ||
+                    settings.custom_ai_api_key ||
+                    ''
+                  }
+                  onChange={(e) => {
+                    const val = e.target.value.trim();
+                    if (val.startsWith('sk-ant-')) {
+                      handleChange('anthropic_api_key', val);
+                    } else if (val.startsWith('sk-or-')) {
+                      handleChange('openrouter_api_key', val);
+                    } else {
+                      handleChange('custom_ai_api_key', val);
+                    }
+                  }}
+                  placeholder="sk-ant-... or sk-or-... or custom key"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-surface-container-low border border-white/10 text-on-surface text-xs font-mono focus:outline-none focus:ring-1 focus:ring-teal-400"
+                />
+              </div>
+            </div>
+
+            {/* Test Connection Button & Status */}
+            <div className="pt-2 border-t border-surface-container-high/40 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+              <span className="text-[11px] text-on-surface-variant">
+                Tests AI by parsing: <em>&ldquo;6 Chapathi, 200g semiya / upma&rdquo;</em>
+              </span>
+              <button
+                type="button"
+                onClick={handleTestAi}
+                disabled={testAiStatus === 'testing'}
+                className="px-4 py-2 rounded-xl bg-teal-500/20 hover:bg-teal-500/30 text-teal-300 border border-teal-500/40 text-xs font-bold transition-all active:scale-95 disabled:opacity-50 cursor-pointer flex items-center justify-center gap-1.5"
+              >
+                <span className={`material-symbols-outlined text-sm ${testAiStatus === 'testing' ? 'animate-spin' : ''}`}>
+                  {testAiStatus === 'testing' ? 'progress_activity' : 'network_check'}
+                </span>
+                <span>{testAiStatus === 'testing' ? 'Testing AI Connection...' : 'Test AI Food Estimation'}</span>
+              </button>
+            </div>
+
+            {testAiMessage && (
+              <div
+                className={`p-3.5 rounded-2xl text-xs space-y-2 border ${
+                  testAiStatus === 'success'
+                    ? 'bg-teal-500/10 border-teal-500/30 text-teal-300'
+                    : testAiMessage.toLowerCase().includes('credit') ||
+                      testAiMessage.toLowerCase().includes('quota') ||
+                      testAiMessage.toLowerCase().includes('billing')
+                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                    : 'bg-error-container/20 border-error/30 text-error'
+                }`}
+              >
+                <div className="flex items-start gap-2">
+                  <span className="material-symbols-outlined text-base shrink-0 mt-0.5">
+                    {testAiStatus === 'success'
+                      ? 'check_circle'
+                      : testAiMessage.toLowerCase().includes('credit') ||
+                        testAiMessage.toLowerCase().includes('quota')
+                      ? 'account_balance_wallet'
+                      : 'error'}
+                  </span>
+                  <span className="leading-relaxed">{testAiMessage}</span>
+                </div>
+
+                {(testAiMessage.toLowerCase().includes('credit') ||
+                  testAiMessage.toLowerCase().includes('quota') ||
+                  testAiMessage.toLowerCase().includes('billing')) && (
+                  <div className="p-3 rounded-xl bg-teal-500/15 border border-teal-500/30 text-teal-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 mt-2">
+                    <div className="space-y-0.5">
+                      <span className="font-bold text-teal-100 flex items-center gap-1">
+                        <span className="material-symbols-outlined text-sm text-teal-300">lightbulb</span>
+                        <span>Use 100% Free AI (No Credits or Card Needed)</span>
+                      </span>
+                      <p className="text-[11px] text-teal-200/90 leading-tight">
+                        Switch Preferred AI Provider to <strong>Google Gemini</strong> or <strong>Groq</strong> to avoid OpenAI prepaid billing.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleChange('ai_provider', 'gemini');
+                        const updated = saveSettings({ ...settings, ai_provider: 'gemini' });
+                        syncSettingsToSupabase(updated);
+                        setTestAiMessage('Switched preferred provider to Google Gemini! Click "Test AI Food Estimation" to verify.');
+                        setTestAiStatus('idle');
+                      }}
+                      className="px-3.5 py-1.5 rounded-lg bg-teal-400 text-black font-bold text-xs shrink-0 cursor-pointer hover:bg-teal-300 transition-all shadow-sm"
+                    >
+                      Switch to Gemini (Free)
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
 

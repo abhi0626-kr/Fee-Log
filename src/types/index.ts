@@ -160,10 +160,16 @@ export interface UserSettings {
   daily_max_sodium_mg?: number; // e.g. 2300mg
   daily_target_calories?: number; // e.g. 2000 kcal
 
-  // AI Food Scanner Config
+  // AI Food Scanner & Macro Estimator Config
   gemini_api_key?: string;
   openai_api_key?: string;
   groq_api_key?: string;
+  anthropic_api_key?: string;
+  openrouter_api_key?: string;
+  custom_ai_api_key?: string;
+  ai_provider?: 'auto' | 'groq' | 'gemini' | 'openai' | 'anthropic' | 'openrouter' | 'custom';
+  ai_model?: string;
+  ai_custom_base_url?: string;
 
   activity_chips: string[];
   food_chips: string[];
@@ -232,6 +238,33 @@ export interface ParsedFoodItemDetail {
   sugar_g: number;
   sodium_mg?: number;
   calories: number;
+}
+
+export interface FoodTextEstimateItemBreakdown {
+  item: string;
+  displayName?: string;
+  quantity?: string;
+  carbs_g: number;
+  protein_g: number;
+  fiber_g: number;
+  sugar_g: number;
+  calories: number;
+  icon?: string;
+}
+
+export interface FoodTextEstimateResult {
+  items: string;
+  carb_size: CarbSize;
+  carbs_g: number;
+  protein_g: number;
+  fiber_g: number;
+  sugar_g: number;
+  sodium_mg?: number;
+  calories: number;
+  explanation: string;
+  breakdown: FoodTextEstimateItemBreakdown[];
+  providerUsed?: string;
+  modelUsed?: string;
 }
 
 export const FOOD_PORTIONS_MAP: Record<string, FoodPortionInfo> = {

@@ -75,6 +75,12 @@ export const DEFAULT_SETTINGS: UserSettings = {
   gemini_api_key: '',
   openai_api_key: '',
   groq_api_key: '',
+  anthropic_api_key: '',
+  openrouter_api_key: '',
+  custom_ai_api_key: '',
+  ai_provider: 'auto',
+  ai_model: '',
+  ai_custom_base_url: '',
 
   activity_chips: DEFAULT_ACTIVITY_CHIPS.map((a) => a.label),
   food_chips: COMMON_FOOD_CHIPS,
@@ -513,6 +519,303 @@ function saveLocalArray<T>(key: string, items: T[]): void {
     }
   }
   notifyDataUpdated();
+}
+
+// Helper to generate a deterministic RFC 4122 v4-formatted UUID from any input string
+export function deterministicUUID(input: string): string {
+  let h1 = 0xdeadbeef ^ 0;
+  let h2 = 0x41c64e6d ^ 0;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  const p1 = (h1 >>> 0).toString(16).padStart(8, '0');
+  const p2 = ((h2 >>> 16) & 0xffff).toString(16).padStart(4, '0');
+  const p3 = '4' + ((h2 >>> 4) & 0x0fff).toString(16).padStart(3, '0');
+  const p4 = (8 + ((h1 >>> 28) & 0x3)).toString(16) + ((h1 >>> 16) & 0x0fff).toString(16).padStart(3, '0');
+  const p5 = (((h1 ^ h2) >>> 0).toString(16).padStart(8, '0') + ((h2 >>> 0) & 0xffff).toString(16).padStart(4, '0')).slice(0, 12);
+  return `${p1}-${p2}-${p3}-${p4}-${p5}`;
+}
+
+// Time helper: parse "HH:MM" into minutes from midnight
+export function timeToMinutes(timeStr?: string): number {
+  if (!timeStr) return 0;
+  const parts = timeStr.split(':').map(Number);
+  if (parts.length >= 2 && !isNaN(parts[0]) && !isNaN(parts[1])) {
+    return parts[0] * 60 + parts[1];
+  }
+  return 0;
+}
+
+// 1. Semantic Insulin Deduplication
+export function deduplicateInsulinRecords(items: InsulinLog[]): { cleaned: InsulinLog[]; deletedIds: string[] } {
+  const byDate = new Map<string, InsulinLog[]>();
+  for (const item of items) {
+    const list = byDate.get(item.log_date) || [];
+    list.push(item);
+    byDate.set(item.log_date, list);
+  }
+
+  const cleaned: InsulinLog[] = [];
+  const deletedIds: string[] = [];
+
+  Array.from(byDate.values()).forEach((dateLogs) => {
+    const scheduledGroups: Record<string, InsulinLog[]> = {
+      morning_regular: [],
+      afternoon_regular: [],
+      night_30_70: [],
+    };
+    const otherDoses: InsulinLog[] = [];
+
+    for (const log of dateLogs) {
+      if (log.insulin_type === 'morning_regular' || log.insulin_type === 'afternoon_regular' || log.insulin_type === 'night_30_70') {
+        scheduledGroups[log.insulin_type].push(log);
+      } else {
+        otherDoses.push(log);
+      }
+    }
+
+    // Regimen rule: At most ONE morning_regular, ONE afternoon_regular, and ONE night_30_70 per day
+    for (const type of ['morning_regular', 'afternoon_regular', 'night_30_70'] as const) {
+      const candidates = scheduledGroups[type];
+      if (candidates.length <= 1) {
+        if (candidates.length === 1) cleaned.push(candidates[0]);
+        continue;
+      }
+
+      // Sort candidates: prefer taken=true, custom non-seed note, newer created_at
+      candidates.sort((a, b) => {
+        let aScore = a.taken ? 10 : 0;
+        let bScore = b.taken ? 10 : 0;
+        if (a.note && !a.note.includes('Before PG')) aScore += 5;
+        if (b.note && !b.note.includes('Before PG')) bScore += 5;
+        if (a.created_at && b.created_at) {
+          aScore += new Date(a.created_at).getTime() / 1e12;
+          bScore += new Date(b.created_at).getTime() / 1e12;
+        }
+        return bScore - aScore;
+      });
+
+      cleaned.push(candidates[0]);
+      for (let i = 1; i < candidates.length; i++) {
+        deletedIds.push(candidates[i].id);
+      }
+    }
+
+    // Deduplicate correction / other doses if same units and within 45 mins
+    const keptOther: InsulinLog[] = [];
+    for (const log of otherDoses) {
+      const logMins = timeToMinutes(log.log_time);
+      const isDupe = keptOther.some((k) => {
+        return k.insulin_type === log.insulin_type && k.units === log.units && Math.abs(timeToMinutes(k.log_time) - logMins) <= 45;
+      });
+      if (isDupe) {
+        deletedIds.push(log.id);
+      } else {
+        keptOther.push(log);
+        cleaned.push(log);
+      }
+    }
+  });
+
+  return { cleaned, deletedIds };
+}
+
+// 2. Semantic Food Deduplication
+export function deduplicateFoodRecords(items: FoodLog[]): { cleaned: FoodLog[]; deletedIds: string[] } {
+  const byDate = new Map<string, FoodLog[]>();
+  for (const item of items) {
+    const list = byDate.get(item.log_date) || [];
+    list.push(item);
+    byDate.set(item.log_date, list);
+  }
+
+  const cleaned: FoodLog[] = [];
+  const deletedIds: string[] = [];
+
+  Array.from(byDate.values()).forEach((dateLogs) => {
+    const mealSlots: Record<string, FoodLog[]> = {
+      breakfast: [],
+      lunch: [],
+      dinner: [],
+    };
+    const snacks: FoodLog[] = [];
+
+    for (const log of dateLogs) {
+      if (log.meal === 'breakfast' || log.meal === 'lunch' || log.meal === 'dinner') {
+        mealSlots[log.meal].push(log);
+      } else {
+        snacks.push(log);
+      }
+    }
+
+    // Regimen rule: At most ONE primary meal slot (breakfast, lunch, dinner) per calendar date
+    for (const slot of ['breakfast', 'lunch', 'dinner'] as const) {
+      const candidates = mealSlots[slot];
+      if (candidates.length <= 1) {
+        if (candidates.length === 1) cleaned.push(candidates[0]);
+        continue;
+      }
+
+      // Sort: prefer log with calculated macros, photo, non-demo items, newer created_at
+      candidates.sort((a, b) => {
+        let aScore = 0;
+        let bScore = 0;
+        if ((a.carbs_g ?? 0) > 0) aScore += 20;
+        if ((b.carbs_g ?? 0) > 0) bScore += 20;
+        if (a.photo_url) aScore += 10;
+        if (b.photo_url) bScore += 10;
+        if (a.items && a.items.length > (b.items?.length || 0)) aScore += 5;
+        if (b.items && b.items.length > (a.items?.length || 0)) bScore += 5;
+        if (a.created_at && b.created_at) {
+          aScore += new Date(a.created_at).getTime() / 1e12;
+          bScore += new Date(b.created_at).getTime() / 1e12;
+        }
+        return bScore - aScore;
+      });
+
+      cleaned.push(candidates[0]);
+      for (let i = 1; i < candidates.length; i++) {
+        deletedIds.push(candidates[i].id);
+      }
+    }
+
+    // Snacks: deduplicate if similar items or within 45 mins
+    const keptSnacks: FoodLog[] = [];
+    for (const snack of snacks) {
+      const sMins = timeToMinutes(snack.log_time);
+      const sNorm = (snack.items || '').trim().toLowerCase();
+      const isDupe = keptSnacks.some((k) => {
+        const kMins = timeToMinutes(k.log_time);
+        const kNorm = (k.items || '').trim().toLowerCase();
+        const sameItems = sNorm && kNorm && (sNorm.includes(kNorm) || kNorm.includes(sNorm));
+        const closeTime = Math.abs(kMins - sMins) <= 45;
+        return sameItems || (closeTime && sNorm === kNorm);
+      });
+      if (isDupe) {
+        deletedIds.push(snack.id);
+      } else {
+        keptSnacks.push(snack);
+        cleaned.push(snack);
+      }
+    }
+  });
+
+  return { cleaned, deletedIds };
+}
+
+// 3. Semantic Activity Deduplication
+export function deduplicateActivityRecords(items: ActivityLog[]): { cleaned: ActivityLog[]; deletedIds: string[] } {
+  const byDate = new Map<string, ActivityLog[]>();
+  for (const item of items) {
+    const list = byDate.get(item.log_date) || [];
+    list.push(item);
+    byDate.set(item.log_date, list);
+  }
+
+  const cleaned: ActivityLog[] = [];
+  const deletedIds: string[] = [];
+
+  Array.from(byDate.values()).forEach((dateLogs) => {
+    const kept: ActivityLog[] = [];
+    for (const act of dateLogs) {
+      const actMins = timeToMinutes(act.log_time);
+      const dupeIndex = kept.findIndex((k) => {
+        if (k.activity_type !== act.activity_type) return false;
+        // Same activity type within 90 mins (e.g. 6:15 AM run vs 6:30 AM run)
+        const diff = Math.abs(timeToMinutes(k.log_time) - actMins);
+        return diff <= 90;
+      });
+
+      if (dupeIndex >= 0) {
+        const existingDupe = kept[dupeIndex];
+        // If the new one has longer duration or custom note, prefer it over generic demo
+        const preferAct =
+          (act.duration_min || 0) > (existingDupe.duration_min || 0) ||
+          (act.note && !act.note.includes('Koramangala park'));
+
+        if (preferAct) {
+          deletedIds.push(existingDupe.id);
+          kept[dupeIndex] = act;
+        } else {
+          deletedIds.push(act.id);
+        }
+      } else {
+        kept.push(act);
+      }
+    }
+    cleaned.push(...kept);
+  });
+
+  return { cleaned, deletedIds };
+}
+
+// 4. Semantic Feel Deduplication
+export function deduplicateFeelRecords(items: FeelLog[]): { cleaned: FeelLog[]; deletedIds: string[] } {
+  const byDate = new Map<string, FeelLog[]>();
+  for (const item of items) {
+    const list = byDate.get(item.log_date) || [];
+    list.push(item);
+    byDate.set(item.log_date, list);
+  }
+
+  const cleaned: FeelLog[] = [];
+  const deletedIds: string[] = [];
+
+  Array.from(byDate.values()).forEach((dateLogs) => {
+    const kept: FeelLog[] = [];
+    for (const fl of dateLogs) {
+      const flMins = timeToMinutes(fl.log_time);
+      const dupeIndex = kept.findIndex((k) => Math.abs(timeToMinutes(k.log_time) - flMins) <= 60);
+      if (dupeIndex >= 0) {
+        const existingDupe = kept[dupeIndex];
+        const preferFl = (fl.symptoms?.length || 0) > (existingDupe.symptoms?.length || 0);
+        if (preferFl) {
+          deletedIds.push(existingDupe.id);
+          kept[dupeIndex] = fl;
+        } else {
+          deletedIds.push(fl.id);
+        }
+      } else {
+        kept.push(fl);
+      }
+    }
+    cleaned.push(...kept);
+  });
+
+  return { cleaned, deletedIds };
+}
+
+// 5. Semantic Glucose Deduplication
+export function deduplicateGlucoseRecords(items: GlucoseLog[]): { cleaned: GlucoseLog[]; deletedIds: string[] } {
+  const byDate = new Map<string, GlucoseLog[]>();
+  for (const item of items) {
+    const list = byDate.get(item.log_date) || [];
+    list.push(item);
+    byDate.set(item.log_date, list);
+  }
+
+  const cleaned: GlucoseLog[] = [];
+  const deletedIds: string[] = [];
+
+  Array.from(byDate.values()).forEach((dateLogs) => {
+    const kept: GlucoseLog[] = [];
+    for (const g of dateLogs) {
+      const gMins = timeToMinutes(g.log_time);
+      const isDupe = kept.find((k) => Math.abs(timeToMinutes(k.log_time) - gMins) <= 20);
+      if (isDupe) {
+        deletedIds.push(g.id);
+      } else {
+        kept.push(g);
+      }
+    }
+    cleaned.push(...kept);
+  });
+
+  return { cleaned, deletedIds };
 }
 
 // Helper to merge local and remote arrays without duplicates
@@ -1266,6 +1569,13 @@ export async function hydrateFromSupabase(targetUserId?: string): Promise<boolea
       }
     }
 
+    // Auto-run semantic deduplication so any cloud duplicates are instantly cleaned
+    try {
+      deduplicateLogs();
+    } catch (dedupeErr) {
+      console.warn('Auto-deduplication notice during hydration:', dedupeErr);
+    }
+
     window.dispatchEvent(new CustomEvent('t1d-data-updated'));
     return anyHydrated;
   } catch (err) {
@@ -1385,7 +1695,23 @@ export function saveInsulinLog(
   log: Omit<InsulinLog, 'id' | 'created_at' | 'user_id'> & { id?: string; user_id?: string }
 ): InsulinLog {
   const existing = getInsulinLogs();
-  const id = log.id || crypto.randomUUID();
+  const isScheduledType =
+    log.insulin_type === 'morning_regular' ||
+    log.insulin_type === 'afternoon_regular' ||
+    log.insulin_type === 'night_30_70';
+
+  let targetId = log.id;
+  // If no ID is provided, check if a scheduled dose of this type already exists for this date to prevent duplicate creation
+  if (!targetId && isScheduledType) {
+    const existingSame = existing.find(
+      (item) => item.log_date === log.log_date && item.insulin_type === log.insulin_type
+    );
+    if (existingSame) {
+      targetId = existingSame.id;
+    }
+  }
+
+  const id = targetId || crypto.randomUUID();
   const userId = log.user_id && log.user_id !== 'user-1' ? log.user_id : getActiveUserId();
   const index = existing.findIndex((item) => item.id === id);
   const existingCreatedAt = index >= 0 ? existing[index].created_at : undefined;
@@ -1421,7 +1747,20 @@ export function saveFoodLog(
   log: Omit<FoodLog, 'id' | 'created_at' | 'user_id'> & { id?: string; user_id?: string }
 ): FoodLog {
   const existing = getFoodLogs();
-  const id = log.id || crypto.randomUUID();
+  const isPrimaryMeal = log.meal === 'breakfast' || log.meal === 'lunch' || log.meal === 'dinner';
+
+  let targetId = log.id;
+  // If no ID is provided and this is a primary meal slot, update the existing slot for this date to prevent duplicate meals
+  if (!targetId && isPrimaryMeal) {
+    const existingSame = existing.find(
+      (item) => item.log_date === log.log_date && item.meal === log.meal
+    );
+    if (existingSame) {
+      targetId = existingSame.id;
+    }
+  }
+
+  const id = targetId || crypto.randomUUID();
   const userId = log.user_id && log.user_id !== 'user-1' ? log.user_id : getActiveUserId();
   const index = existing.findIndex((item) => item.id === id);
   const existingCreatedAt = index >= 0 ? existing[index].created_at : undefined;
@@ -1558,11 +1897,18 @@ export function deleteGlucoseLog(id: string): void {
 
 // MERGED CHRONOLOGICAL FEED
 export function getUnifiedLogsForDate(dateStr: string): UnifiedLogItem[] {
-  const insulin = getInsulinLogs().filter((l) => l.log_date === dateStr);
-  const food = getFoodLogs().filter((l) => l.log_date === dateStr);
-  const activity = getActivityLogs().filter((l) => l.log_date === dateStr);
-  const feel = getFeelLogs().filter((l) => l.log_date === dateStr);
-  const glucose = getGlucoseLogs().filter((l) => l.log_date === dateStr);
+  const rawInsulin = getInsulinLogs().filter((l) => l.log_date === dateStr);
+  const rawFood = getFoodLogs().filter((l) => l.log_date === dateStr);
+  const rawActivity = getActivityLogs().filter((l) => l.log_date === dateStr);
+  const rawFeel = getFeelLogs().filter((l) => l.log_date === dateStr);
+  const rawGlucose = getGlucoseLogs().filter((l) => l.log_date === dateStr);
+
+  // Apply semantic deduplication so timeline feed and metrics are never doubled
+  const { cleaned: insulin } = deduplicateInsulinRecords(rawInsulin);
+  const { cleaned: food } = deduplicateFoodRecords(rawFood);
+  const { cleaned: activity } = deduplicateActivityRecords(rawActivity);
+  const { cleaned: feel } = deduplicateFeelRecords(rawFeel);
+  const { cleaned: glucose } = deduplicateGlucoseRecords(rawGlucose);
 
   const unified: UnifiedLogItem[] = [];
 
@@ -1661,89 +2007,69 @@ export function deduplicateLogs(): DeduplicateResult {
     total: 0,
   };
 
-  // 1. Food duplicate resolution (same date, time, meal, and items)
-  const foods = getFoodLogs();
-  const seenFood = new Map<string, FoodLog>();
-  const duplicateFoodIds: string[] = [];
-  for (const f of foods) {
-    const key = `${f.log_date}_${f.log_time}_${f.meal}_${(f.items || '').trim().toLowerCase()}`;
-    if (seenFood.has(key)) {
-      duplicateFoodIds.push(f.id);
-    } else {
-      seenFood.set(key, f);
-    }
-  }
-  for (const id of duplicateFoodIds) {
-    deleteFoodLog(id);
-    result.food++;
-  }
-
-  // 2. Insulin duplicate resolution (same date, time, insulin_type, and units)
+  // 1. Insulin Deduplication
   const insulins = getInsulinLogs();
-  const seenInsulin = new Map<string, InsulinLog>();
-  const duplicateInsulinIds: string[] = [];
-  for (const ins of insulins) {
-    const key = `${ins.log_date}_${ins.log_time}_${ins.insulin_type}_${ins.units}`;
-    if (seenInsulin.has(key)) {
-      duplicateInsulinIds.push(ins.id);
-    } else {
-      seenInsulin.set(key, ins);
+  const { cleaned: cleanedInsulin, deletedIds: delInsulin } = deduplicateInsulinRecords(insulins);
+  if (delInsulin.length > 0) {
+    saveLocalArray(STORAGE_KEYS.INSULIN, cleanedInsulin);
+    for (const id of delInsulin) {
+      markIdAsDeleted(id, 'insulin_logs');
+      addToQueue({ id, table: 'insulin_logs', action: 'delete', payload: { id } });
+      void executeDirectDelete('insulin_logs', id);
     }
-  }
-  for (const id of duplicateInsulinIds) {
-    deleteInsulinLog(id);
-    result.insulin++;
+    result.insulin = delInsulin.length;
   }
 
-  // 3. Activity duplicate resolution (same date, time, activity_type, and duration)
+  // 2. Food Deduplication
+  const foods = getFoodLogs();
+  const { cleaned: cleanedFood, deletedIds: delFood } = deduplicateFoodRecords(foods);
+  if (delFood.length > 0) {
+    saveLocalArray(STORAGE_KEYS.FOOD, cleanedFood);
+    for (const id of delFood) {
+      markIdAsDeleted(id, 'food_logs');
+      addToQueue({ id, table: 'food_logs', action: 'delete', payload: { id } });
+      void executeDirectDelete('food_logs', id);
+    }
+    result.food = delFood.length;
+  }
+
+  // 3. Activity Deduplication
   const activities = getActivityLogs();
-  const seenActivity = new Map<string, ActivityLog>();
-  const duplicateActivityIds: string[] = [];
-  for (const a of activities) {
-    const key = `${a.log_date}_${a.log_time}_${a.activity_type}_${a.duration_min}`;
-    if (seenActivity.has(key)) {
-      duplicateActivityIds.push(a.id);
-    } else {
-      seenActivity.set(key, a);
+  const { cleaned: cleanedAct, deletedIds: delAct } = deduplicateActivityRecords(activities);
+  if (delAct.length > 0) {
+    saveLocalArray(STORAGE_KEYS.ACTIVITY, cleanedAct);
+    for (const id of delAct) {
+      markIdAsDeleted(id, 'activity_logs');
+      addToQueue({ id, table: 'activity_logs', action: 'delete', payload: { id } });
+      void executeDirectDelete('activity_logs', id);
     }
-  }
-  for (const id of duplicateActivityIds) {
-    deleteActivityLog(id);
-    result.activity++;
+    result.activity = delAct.length;
   }
 
-  // 4. Feel duplicate resolution (same date, time, and feel level)
+  // 4. Feel Deduplication
   const feels = getFeelLogs();
-  const seenFeel = new Map<string, FeelLog>();
-  const duplicateFeelIds: string[] = [];
-  for (const fl of feels) {
-    const key = `${fl.log_date}_${fl.log_time}_${fl.feel}`;
-    if (seenFeel.has(key)) {
-      duplicateFeelIds.push(fl.id);
-    } else {
-      seenFeel.set(key, fl);
+  const { cleaned: cleanedFeel, deletedIds: delFeel } = deduplicateFeelRecords(feels);
+  if (delFeel.length > 0) {
+    saveLocalArray(STORAGE_KEYS.FEEL, cleanedFeel);
+    for (const id of delFeel) {
+      markIdAsDeleted(id, 'feel_logs');
+      addToQueue({ id, table: 'feel_logs', action: 'delete', payload: { id } });
+      void executeDirectDelete('feel_logs', id);
     }
-  }
-  for (const id of duplicateFeelIds) {
-    deleteFeelLog(id);
-    result.feel++;
+    result.feel = delFeel.length;
   }
 
-  // 5. Glucose duplicate resolution (same date, time, and reading)
+  // 5. Glucose Deduplication
   const glucoses = getGlucoseLogs();
-  const seenGlucose = new Map<string, GlucoseLog>();
-  const duplicateGlucoseIds: string[] = [];
-  for (const g of glucoses) {
-    const key = `${g.log_date}_${g.log_time}_${g.reading_mgdl}`;
-    if (seenGlucose.has(key)) {
-      duplicateGlucoseIds.push(g.id);
-    } else {
-      seenGlucose.set(key, g);
+  const { cleaned: cleanedGlucose, deletedIds: delGlucose } = deduplicateGlucoseRecords(glucoses);
+  if (delGlucose.length > 0) {
+    saveLocalArray(STORAGE_KEYS.GLUCOSE, cleanedGlucose);
+    for (const id of delGlucose) {
+      markIdAsDeleted(id, 'glucose_logs');
+      addToQueue({ id, table: 'glucose_logs', action: 'delete', payload: { id } });
+      void executeDirectDelete('glucose_logs', id);
     }
-  }
-  for (const id of duplicateGlucoseIds) {
-    deleteGlucoseLog(id);
-    result.glucose++;
+    result.glucose = delGlucose.length;
   }
 
   result.total = result.insulin + result.food + result.activity + result.feel + result.glucose;
@@ -1878,7 +2204,7 @@ export function seedRealisticPGData(): void {
     // 1. Morning Insulin (Regular 20U at 07:45 or 08:00)
     // On today, let's leave night insulin pending so user can interact!
     insulinList.push({
-      id: crypto.randomUUID(),
+      id: deterministicUUID(`seed-insulin-morning-${dateStr}`),
       user_id: userId,
       log_date: dateStr,
       log_time: '07:50',
@@ -1891,7 +2217,7 @@ export function seedRealisticPGData(): void {
     if (!isToday) {
       // Night Insulin (30/70 25U at 20:30)
       insulinList.push({
-        id: crypto.randomUUID(),
+        id: deterministicUUID(`seed-insulin-night-${dateStr}`),
         user_id: userId,
         log_date: dateStr,
         log_time: '20:30',
@@ -1907,7 +2233,7 @@ export function seedRealisticPGData(): void {
     const breakfastCarbSize = 'medium' as const;
     const breakfastNutrients = estimateNutrientsFromItems(breakfastItems, breakfastCarbSize);
     foodList.push({
-      id: crypto.randomUUID(),
+      id: deterministicUUID(`seed-food-breakfast-${dateStr}`),
       user_id: userId,
       log_date: dateStr,
       log_time: '08:15',
@@ -1921,7 +2247,7 @@ export function seedRealisticPGData(): void {
     // 3. Morning Run (5-10 km) on most days (day 1, 2, 4, 5, 7, 8, 10, 11, 13)
     if (i % 3 !== 0) {
       activityList.push({
-        id: crypto.randomUUID(),
+        id: deterministicUUID(`seed-activity-run-${dateStr}`),
         user_id: userId,
         log_date: dateStr,
         log_time: '06:30',
@@ -1938,7 +2264,7 @@ export function seedRealisticPGData(): void {
       // Day 3: Skipped lunch completely -> Low feel at 15:00
       if (i === 3) {
         feelList.push({
-          id: crypto.randomUUID(),
+          id: deterministicUUID(`seed-feel-lunch-${dateStr}`),
           user_id: userId,
           log_date: dateStr,
           log_time: '15:15',
@@ -1948,7 +2274,7 @@ export function seedRealisticPGData(): void {
         });
         // Occasional paired glucose reading on low feel
         glucoseList.push({
-          id: crypto.randomUUID(),
+          id: deterministicUUID(`seed-glucose-lunch-${dateStr}`),
           user_id: userId,
           log_date: dateStr,
           log_time: '15:20',
@@ -1961,7 +2287,7 @@ export function seedRealisticPGData(): void {
         const lateLunchItems = 'rice with dal, curd';
         const lateLunchCarb = 'large' as const;
         foodList.push({
-          id: crypto.randomUUID(),
+          id: deterministicUUID(`seed-food-lunch-${dateStr}`),
           user_id: userId,
           log_date: dateStr,
           log_time: '14:45',
@@ -1972,7 +2298,7 @@ export function seedRealisticPGData(): void {
           ...estimateNutrientsFromItems(lateLunchItems, lateLunchCarb),
         });
         feelList.push({
-          id: crypto.randomUUID(),
+          id: deterministicUUID(`seed-feel-lunch-${dateStr}`),
           user_id: userId,
           log_date: dateStr,
           log_time: '14:15',
@@ -1993,7 +2319,7 @@ export function seedRealisticPGData(): void {
         : '3 chapathi with dal';
 
       foodList.push({
-        id: crypto.randomUUID(),
+        id: deterministicUUID(`seed-food-lunch-${dateStr}`),
         user_id: userId,
         log_date: dateStr,
         log_time: '13:15',
@@ -2007,7 +2333,7 @@ export function seedRealisticPGData(): void {
       // Afternoon high pattern (3pm - 7pm, e.g. 15:45 to 17:30)
       if (isRiceDay || isDosaDay) {
         feelList.push({
-          id: crypto.randomUUID(),
+          id: deterministicUUID(`seed-feel-afternoon-${dateStr}`),
           user_id: userId,
           log_date: dateStr,
           log_time: '16:30',
@@ -2021,7 +2347,7 @@ export function seedRealisticPGData(): void {
         // Add 2 occasional glucose readings paired with high feels for calibration rule
         if (i === 4) {
           glucoseList.push({
-            id: crypto.randomUUID(),
+            id: deterministicUUID(`seed-glucose-afternoon-${dateStr}`),
             user_id: userId,
             log_date: dateStr,
             log_time: '16:40',
@@ -2031,7 +2357,7 @@ export function seedRealisticPGData(): void {
           });
         } else if (i === 8) {
           glucoseList.push({
-            id: crypto.randomUUID(),
+            id: deterministicUUID(`seed-glucose-afternoon-${dateStr}`),
             user_id: userId,
             log_date: dateStr,
             log_time: '16:35',
@@ -2043,7 +2369,7 @@ export function seedRealisticPGData(): void {
       } else {
         // Chapathi day -> feel okay
         feelList.push({
-          id: crypto.randomUUID(),
+          id: deterministicUUID(`seed-feel-afternoon-${dateStr}`),
           user_id: userId,
           log_date: dateStr,
           log_time: '16:00',
@@ -2057,7 +2383,7 @@ export function seedRealisticPGData(): void {
     // 5. Evening Calisthenics (18:30)
     if (i % 2 === 0) {
       activityList.push({
-        id: crypto.randomUUID(),
+        id: deterministicUUID(`seed-activity-calisthenics-${dateStr}`),
         user_id: userId,
         log_date: dateStr,
         log_time: '18:30',
@@ -2073,7 +2399,7 @@ export function seedRealisticPGData(): void {
       const dinnerItems = 'chapathi with veg kurma, egg';
       const dinnerCarb = 'medium' as const;
       foodList.push({
-        id: crypto.randomUUID(),
+        id: deterministicUUID(`seed-food-dinner-${dateStr}`),
         user_id: userId,
         log_date: dateStr,
         log_time: '20:45',

@@ -141,7 +141,7 @@ export function computeRule1HighAfterLunch(
 
   const totalDaysWithLunch = Math.max(lunchByDate.size, highDays.size);
   const highFeelDaysCount = highDays.size;
-  const hasEnoughData = totalDaysWithLunch >= 1;
+  const hasEnoughData = totalDaysWithLunch >= 3;
 
   let sentence = 'Not enough data yet — keep logging.';
   if (hasEnoughData) {

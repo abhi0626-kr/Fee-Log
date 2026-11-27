@@ -15,6 +15,7 @@ import {
   deleteFeelLog,
   deleteGlucoseLog,
   hydrateFromSupabase,
+  deduplicateLogs,
 } from '@/lib/sync-storage';
 import {
   UnifiedLogItem,
@@ -63,6 +64,7 @@ export default function TimelinePage() {
   }, [selectedDate]);
 
   useEffect(() => {
+    deduplicateLogs();
     refreshLogs();
     hydrateFromSupabase().then(() => refreshLogs());
 

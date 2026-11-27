@@ -25,6 +25,8 @@ import {
   deleteFeelLog,
   deleteGlucoseLog,
   seedRealisticPGData,
+  deduplicateLogs,
+  deduplicateInsulinRecords,
   DEFAULT_SETTINGS,
 } from '@/lib/sync-storage';
 import {
@@ -143,7 +145,8 @@ export default function QuickLogPage() {
     const logs = getUnifiedLogsForDate(todayStr);
     setTodayLogs(logs);
 
-    const insulin = getInsulinLogs().filter((l) => l.log_date === todayStr);
+    const rawInsulin = getInsulinLogs().filter((l) => l.log_date === todayStr);
+    const { cleaned: insulin } = deduplicateInsulinRecords(rawInsulin);
     setTodayInsulinLogs(insulin);
 
     const allDates = getAllLoggedDates();
@@ -169,6 +172,7 @@ export default function QuickLogPage() {
 
   useEffect(() => {
     setMounted(true);
+    deduplicateLogs();
     refreshData();
     hydrateFromSupabase().then(() => {
       refreshData();
@@ -225,10 +229,12 @@ export default function QuickLogPage() {
 
   // Toggle or save dose with chosen units and actual current time
   const handleToggleInsulinDose = async (type: InsulinType, chosenUnits: number) => {
-    const existing = todayInsulinLogs.find((l) => l.insulin_type === type);
+    const matching = todayInsulinLogs.filter((l) => l.insulin_type === type);
     try {
-      if (existing) {
-        await deleteInsulinLog(existing.id);
+      if (matching.length > 0) {
+        for (const item of matching) {
+          await deleteInsulinLog(item.id);
+        }
       } else {
         const actualCurrentTime = getCurrentTimeIST();
         const defaultNote =
