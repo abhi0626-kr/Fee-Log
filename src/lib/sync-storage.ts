@@ -1117,9 +1117,12 @@ async function flushOfflineQueueInternal(): Promise<SyncResult> {
       if (item.action === 'delete') {
         deletes.push(item);
       } else {
+        const rawPayload = (item.payload as Record<string, unknown>) || {};
+        const rawUserId = typeof rawPayload.user_id === 'string' ? rawPayload.user_id : '';
+        const validUserId = rawUserId.length > 20 && rawUserId.includes('-') && !rawUserId.includes('demo') ? rawUserId : effectiveUserId;
         const payload = {
-          ...(item.payload as Record<string, unknown>),
-          user_id: ((item.payload as Record<string, unknown>).user_id as string) || effectiveUserId,
+          ...rawPayload,
+          user_id: validUserId,
         };
         if (!tableUpserts[item.table]) tableUpserts[item.table] = [];
         tableUpserts[item.table].push({ item, payload });
@@ -2085,11 +2088,17 @@ export async function pushAllLocalLogsToDatabase(): Promise<{ success: boolean; 
   const client = supabase;
   const userId = (await getCloudAuthUserId()) || getActiveUserId();
   try {
-    const insulin = getInsulinLogs().map((l) => ({ ...l, user_id: l.user_id || userId }));
-    const food = getFoodLogs().map((l) => ({ ...l, user_id: l.user_id || userId }));
-    const activity = getActivityLogs().map((l) => ({ ...l, user_id: l.user_id || userId }));
-    const feel = getFeelLogs().map((l) => ({ ...l, user_id: l.user_id || userId }));
-    const glucose = getGlucoseLogs().map((l) => ({ ...l, user_id: l.user_id || userId }));
+    const insulin = getInsulinLogs().map((l) => ({ ...l, user_id: userId }));
+    const food = getFoodLogs().map((l) => ({ ...l, user_id: userId }));
+    const activity = getActivityLogs().map((l) => ({ ...l, user_id: userId }));
+    const feel = getFeelLogs().map((l) => ({ ...l, user_id: userId }));
+    const glucose = getGlucoseLogs().map((l) => ({ ...l, user_id: userId }));
+
+    saveLocalArray(STORAGE_KEYS.INSULIN, insulin);
+    saveLocalArray(STORAGE_KEYS.FOOD, food);
+    saveLocalArray(STORAGE_KEYS.ACTIVITY, activity);
+    saveLocalArray(STORAGE_KEYS.FEEL, feel);
+    saveLocalArray(STORAGE_KEYS.GLUCOSE, glucose);
 
     let count = 0;
     const promises: Promise<void>[] = [];
@@ -2179,11 +2188,27 @@ export function clearAllLocalData(): void {
   localStorage.removeItem(STORAGE_KEYS.DELETED_IDS);
 }
 
+// Completely refresh device storage with clean authoritative data from Supabase
+export async function restoreFromSupabase(): Promise<{ success: boolean; count: number; error?: string }> {
+  if (!isSupabaseConfigured || !supabase) {
+    return { success: false, count: 0, error: 'Database is not configured.' };
+  }
+  clearAllLocalData();
+  const hydrated = await hydrateFromSupabase();
+  const count =
+    getInsulinLogs().length +
+    getFoodLogs().length +
+    getActivityLogs().length +
+    getFeelLogs().length +
+    getGlucoseLogs().length;
+  return { success: hydrated, count };
+}
+
 // DEMO DATA SEEDER
 // Populates 14 days of realistic Bangalore PG student data
 export function seedRealisticPGData(): void {
   clearAllLocalData();
-  const userId = 'demo-user-pg-bangalore';
+  const userId = getActiveUserId();
 
   const insulinList: InsulinLog[] = [];
   const foodList: FoodLog[] = [];

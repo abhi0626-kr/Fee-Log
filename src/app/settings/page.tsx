@@ -17,6 +17,7 @@ import {
   signOutUser,
   deduplicateLogs,
   pushAllLocalLogsToDatabase,
+  restoreFromSupabase,
   hydrateFromSupabase,
 } from '@/lib/sync-storage';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
@@ -282,6 +283,52 @@ export default function SettingsPage() {
       setIsSyncingServer(false);
     }
     setTimeout(() => setDataMessage(null), 5000);
+  };
+
+  const handleForcePushToCloud = async () => {
+    setIsSyncingServer(true);
+    setDataMessage(null);
+    try {
+      await syncSettingsToSupabase(settings);
+      const pushRes = await pushAllLocalLogsToDatabase();
+      await flushOfflineQueue();
+      await hydrateFromSupabase();
+      setSettings(getSettings());
+      setPendingQueueCount(getOfflineQueue().length);
+      if (pushRes.success) {
+        setDataMessage(`All device logs (${pushRes.count} records) successfully uploaded to your cloud account! Laptop and other devices will now reflect them.`);
+      } else {
+        setDataMessage(pushRes.error || 'Failed to push logs to cloud.');
+      }
+    } catch (err) {
+      setDataMessage(`Push failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
+    } finally {
+      setIsSyncingServer(false);
+      setTimeout(() => setDataMessage(null), 5000);
+    }
+  };
+
+  const handleRestoreFromCloud = async () => {
+    if (!confirm('This will refresh this device by downloading all your saved records directly from the cloud database. Any local demo data or un-synced entries will be replaced with cloud records. Proceed?')) {
+      return;
+    }
+    setIsSyncingServer(true);
+    setDataMessage(null);
+    try {
+      const res = await restoreFromSupabase();
+      setSettings(getSettings());
+      setPendingQueueCount(getOfflineQueue().length);
+      if (res.success) {
+        setDataMessage(`Device successfully restored from cloud database! ${res.count} records loaded.`);
+      } else {
+        setDataMessage(res.error || 'Failed to restore from cloud database.');
+      }
+    } catch (err) {
+      setDataMessage(`Restore failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
+    } finally {
+      setIsSyncingServer(false);
+      setTimeout(() => setDataMessage(null), 5000);
+    }
   };
 
   const handleClearPendingQueue = () => {
@@ -1329,41 +1376,72 @@ export default function SettingsPage() {
           <span>Data Storage &amp; Demo Rhythms</span>
         </div>
 
-        <div className="mb-4 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 rounded-2xl bg-secondary-container/15 border border-secondary/20 p-4">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <span className="font-headline-sm text-xs text-on-surface font-bold">Cloud Sync</span>
-              {pendingQueueCount > 0 && (
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-secondary/20 text-secondary border border-secondary/30">
-                  {pendingQueueCount} pending
-                </span>
-              )}
+        <div className="mb-4 flex flex-col gap-3 rounded-2xl bg-secondary-container/15 border border-secondary/20 p-4">
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <span className="font-headline-sm text-xs text-on-surface font-bold">Cloud Sync &amp; Multi-Device Consistency</span>
+                {pendingQueueCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-secondary/20 text-secondary border border-secondary/30">
+                    {pendingQueueCount} pending
+                  </span>
+                )}
+              </div>
+              <p className="font-body-md text-[11px] text-on-surface-variant max-w-lg">
+                {pendingQueueCount > 0
+                  ? `${pendingQueueCount} local update${pendingQueueCount > 1 ? 's' : ''} waiting to sync to the cloud database.`
+                  : 'All local records match your cloud database connection.'}
+              </p>
             </div>
-            <p className="font-body-md text-[11px] text-on-surface-variant max-w-lg">
-              {pendingQueueCount > 0
-                ? `${pendingQueueCount} local update${pendingQueueCount > 1 ? 's' : ''} waiting to sync to the cloud database.`
-                : 'All local changes are reconciled.'}
-            </p>
-          </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            {pendingQueueCount > 0 && (
+            <div className="flex items-center gap-2 flex-wrap">
+              {pendingQueueCount > 0 && (
+                <button
+                  onClick={handleClearPendingQueue}
+                  type="button"
+                  className="px-3 py-2 rounded-full bg-surface-container-high hover:bg-surface-bright text-on-surface-variant hover:text-on-surface font-label-md text-xs font-semibold transition-all whitespace-nowrap border border-white/10"
+                  title="Keep logs stored locally on this device and clear the pending sync queue"
+                >
+                  Clear Queue ({pendingQueueCount})
+                </button>
+              )}
               <button
-                onClick={handleClearPendingQueue}
+                onClick={handleManualSync}
                 type="button"
-                className="px-3 py-2 rounded-full bg-surface-container-high hover:bg-surface-bright text-on-surface-variant hover:text-on-surface font-label-md text-xs font-semibold transition-all whitespace-nowrap border border-white/10"
-                title="Keep logs stored locally on this device and clear the pending sync queue"
+                disabled={isSyncingServer}
+                className="px-4 py-2 rounded-full bg-secondary-container hover:bg-secondary text-on-secondary-container font-label-md text-xs font-bold transition-all whitespace-nowrap disabled:opacity-60 flex items-center gap-1.5"
               >
-                Clear Queue ({pendingQueueCount})
+                <span className={`material-symbols-outlined text-sm ${isSyncingServer ? 'animate-spin' : ''}`}>sync</span>
+                <span>{isSyncingServer ? 'Syncing...' : 'Sync Now'}</span>
               </button>
-            )}
-            <button
-              onClick={handleManualSync}
-              type="button"
-              disabled={isSyncingServer}
-              className="px-4 py-2 rounded-full bg-secondary-container hover:bg-secondary text-on-secondary-container font-label-md text-xs font-bold transition-all whitespace-nowrap disabled:opacity-60"
-            >
-              {isSyncingServer ? 'Syncing...' : 'Sync Pending Logs Now'}
-            </button>
+            </div>
+          </div>
+
+          <div className="pt-3 border-t border-secondary/15 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+            <div className="text-[11px] text-on-surface-variant">
+              <span className="font-semibold text-on-surface">Device Sync Actions:</span> Push all logs on this phone to the cloud, or pull fresh from the cloud to overwrite local demo entries.
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                onClick={handleForcePushToCloud}
+                type="button"
+                disabled={isSyncingServer}
+                title="Upload all entries on this device to your cloud account so laptop reflects them"
+                className="px-3 py-1.5 rounded-full bg-surface-container-high hover:bg-surface-bright text-primary border border-primary/25 font-label-md text-xs font-bold transition-all whitespace-nowrap disabled:opacity-60 flex items-center gap-1"
+              >
+                <span className="material-symbols-outlined text-sm">cloud_upload</span>
+                <span>Push Device to Cloud</span>
+              </button>
+              <button
+                onClick={handleRestoreFromCloud}
+                type="button"
+                disabled={isSyncingServer}
+                title="Wipe local demo cache and download the clean records from the cloud database"
+                className="px-3 py-1.5 rounded-full bg-surface-container-high hover:bg-surface-bright text-secondary border border-secondary/25 font-label-md text-xs font-bold transition-all whitespace-nowrap disabled:opacity-60 flex items-center gap-1"
+              >
+                <span className="material-symbols-outlined text-sm">cloud_download</span>
+                <span>Restore from Cloud</span>
+              </button>
+            </div>
           </div>
         </div>
 
