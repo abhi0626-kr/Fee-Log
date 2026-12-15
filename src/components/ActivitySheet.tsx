@@ -133,11 +133,11 @@ export default function ActivitySheet({
               setActivityType('run');
               setDurationMin(45);
               setIntensity('moderate');
-              setNote('Cubbon Park 8km aerobic loop');
+              setNote('Neeladri wipro Avenue 10KM Run');
             }}
             className="px-3 py-1 rounded-full text-xs font-semibold bg-secondary-container/15 text-secondary border border-secondary/20 hover:bg-secondary-container/25 transition-colors"
           >
-            + Cubbon Park 8k Run
+            + Neeladri 10KM Run
           </button>
           <button
             type="button"
@@ -145,7 +145,7 @@ export default function ActivitySheet({
               setActivityType('calisthenics');
               setDurationMin(35);
               setIntensity('moderate');
-              setNote('PG Terrace pull-ups & core routine');
+              setNote('PG Terrace pull-ups & Handstand routine');
             }}
             className="px-3 py-1 rounded-full text-xs font-semibold bg-secondary-container/15 text-secondary border border-secondary/20 hover:bg-secondary-container/25 transition-colors"
           >

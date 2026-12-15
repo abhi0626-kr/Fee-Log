@@ -35,6 +35,6 @@
     "typescript": "^5"
   },
   "optionalDependencies": {
-    "@next/swc-win32-x64-msvc": "14.2.35"
+    "@next/swc-win32-x64-msvc": "14.2.33"
   }
 }
