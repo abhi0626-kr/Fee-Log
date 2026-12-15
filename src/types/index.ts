@@ -6,7 +6,7 @@ export type InsulinType =
   | 'other';
 export type MealType = 'breakfast' | 'lunch' | 'dinner' | 'snack';
 export type CarbSize = 'small' | 'medium' | 'large';
-export type ActivityType = 'run' | 'calisthenics' | 'walk' | 'other';
+export type ActivityType = 'run' | 'calisthenics' | 'Stretch' | 'other';
 export type IntensityType = 'light' | 'moderate' | 'hard';
 export type FeelLevel = 'low' | 'slightly_low' | 'okay' | 'slightly_high' | 'high';
 export type GlucoseContext = 'fasting' | 'post_lunch' | 'pre_bed' | 'other';

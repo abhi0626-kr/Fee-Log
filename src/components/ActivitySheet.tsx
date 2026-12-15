@@ -80,7 +80,7 @@ export default function ActivitySheet({
   const activityOptions: { id: ActivityType; label: string }[] = [
     { id: 'run', label: 'Run' },
     { id: 'calisthenics', label: 'Calisthenics' },
-    { id: 'walk', label: 'Walk' },
+    { id: 'Stretch', label: 'Stretch' },
     { id: 'other', label: 'Other' },
   ];
 
@@ -150,6 +150,18 @@ export default function ActivitySheet({
             className="px-3 py-1 rounded-full text-xs font-semibold bg-secondary-container/15 text-secondary border border-secondary/20 hover:bg-secondary-container/25 transition-colors"
           >
             + Terrace Calisthenics
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActivityType('Stretch');
+              setDurationMin(20);
+              setIntensity('moderate');
+              setNote('Bed room stretching & mobility routine');
+            }}
+            className="px-3 py-1 rounded-full text-xs font-semibold bg-secondary-container/15 text-secondary border border-secondary/20 hover:bg-secondary-container/25 transition-colors"
+          >
+            + Bed Room Stretching
           </button>
         </div>
 
